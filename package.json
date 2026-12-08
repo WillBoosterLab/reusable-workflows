@@ -12,7 +12,7 @@
     "lint": "bun wb lint",
     "lint-fix": "bun wb lint --fix",
     "prepare": "(bun lefthook install || true) && (test ! -f .lefthook/normalize-bun-lockfile.sh || bash .lefthook/normalize-bun-lockfile.sh)",
-    "sync": "one-way-git-sync -v -i node_modules -i renovate.jsonc -d git@github.com:WillBoosterLab/reusable-workflows.git -b main",
+    "sync": "sh -c 'status=0; for org in WillBoosterLab reviewfixloop; do one-way-git-sync -v -i node_modules -i renovate.jsonc -d \"git@github.com:$org/reusable-workflows.git\" -b main \"$@\" || status=1; done; exit $status' sync",
     "sync-force": "bun run sync --force",
     "test": "bun .github/scripts/checkRunnerPolicy.mjs && bun .github/scripts/checkTestOutput.mjs && bun .github/scripts/checkSemanticPrTitle.mjs",
     "test/ci": "bun wb test-on-ci",

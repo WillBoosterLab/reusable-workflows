@@ -1,0 +1,53 @@
+name: Add close comment
+
+on:
+  workflow_call:
+    inputs:
+      target_organization:
+        required: false
+        type: string
+
+jobs:
+  close-comment:
+    if: ${{ !inputs.target_organization || github.repository_owner == inputs.target_organization }}
+    # `small` includes runners whose old OS cannot run mise.toml tools such as fnox, so this job may
+    # use only the Node (18+) and gh already on the runner's PATH.
+    runs-on: ${{ (toJSON(github.event.repository.private) == 'false' && 'ubuntu-latest') || fromJSON('["self-hosted", "small"]') }}
+    env:
+      FORCE_COLOR: 3
+    steps:
+      # The branch name is an attacker-controlled script-injection source, so it reaches the
+      # generated script only via process.env (never interpolated into shell or JS source).
+      - run: |
+          mkdir -p temp
+          cat - > temp/addCloseComment.mjs << 'END_OF_HEARDOC'
+          import { spawnSync } from 'node:child_process';
+          const headRef = process.env.HEAD_REF ?? '';
+          const prNumber = process.env.PR_NUMBER ?? '';
+          const repository = process.env.REPOSITORY ?? '';
+          const url = `https://github.com/${repository}/pull/${prNumber}`;
+          const [issueNumber] = headRef.split(/[-_]/);
+          const issueNumberRegex = /^[0-9]+$/;
+          if (issueNumberRegex.test(issueNumber)) {
+              const ret = spawnSync('gh', ['pr', 'view', url, '--json', 'body'], { encoding: 'utf8' });
+              if (!ret.stdout) {
+                  console.error('spawnSync():', ret);
+                  throw new Error(`No stdout: ${ret}`);
+              }
+              const commentBody = JSON.parse(ret.stdout)['body'];
+              const closeCommentRegex = new RegExp(`Close\\s+#${issueNumber}`, 'i');
+              if (!closeCommentRegex.test(commentBody)) {
+                  const newBody = `Close #${issueNumber}\r\n${commentBody.replace(/Close #<.*> *\n?/i, '')}`;
+                  spawnSync('gh', ['pr', 'edit', url, '--body', newBody]);
+              }
+          }
+          END_OF_HEARDOC
+          cat temp/addCloseComment.mjs
+      - run: |
+          node temp/addCloseComment.mjs || true
+          rm -Rf temp
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}

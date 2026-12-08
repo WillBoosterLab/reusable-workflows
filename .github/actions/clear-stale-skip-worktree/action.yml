@@ -1,0 +1,26 @@
+name: Clear stale Git state
+description: >-
+  A crashed or cancelled run can leave lock files from a Git process killed mid-operation, which make
+  every later Git command that touches the same ref or index fail, and skip-worktree bits (from the
+  registry-config hide steps) that survive every reset/clean and make checkout fail once the consumer
+  deletes the committed file. Either permanently wedges a persistent workspace, so clear both before
+  checkout.
+runs:
+  using: composite
+  steps:
+    - name: Remove lock files left by a killed Git process
+      shell: bash
+      # A runner runs one job at a time and kills the previous job's processes when that job ends,
+      # so no live Git process can hold these locks at the start of a job. This runs first because
+      # the skip-worktree cleanup below needs the index lock.
+      run: |
+        if [[ -d .git ]]; then
+          find .git -type f -name '*.lock' -print -delete
+        fi
+    - name: Clear stale skip-worktree bits left by a crashed previous run
+      shell: bash
+      run: |
+        if [[ -d .git ]]; then
+          git ls-files -v 2> /dev/null | grep '^S ' | cut -c3- | tr '\n' '\0' | xargs -0 git update-index --no-skip-worktree -- 2> /dev/null || true
+          git checkout -- . 2> /dev/null || true
+        fi

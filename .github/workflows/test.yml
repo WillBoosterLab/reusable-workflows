@@ -1,0 +1,732 @@
+name: Test
+
+on:
+  workflow_call:
+    inputs:
+      upload_test_log:
+        description: Upload raw test output (not secret-masked). Enable only when test output contains no secrets.
+        default: false
+        required: false
+        type: boolean
+      artifact_path:
+        required: false
+        type: string
+      ci_label:
+        default: medium
+        required: false
+        type: string
+      custom_test_command:
+        required: false
+        type: string
+      environment:
+        required: false
+        type: string
+      github_hosted_runner:
+        description: Cannot override repository visibility; private repositories always use self-hosted runners.
+        required: false
+        type: boolean
+      paths_ignore:
+        default: '["**.md", "**/docs/**"]'
+        required: false
+        type: string
+      paths:
+        description: JSON array of path patterns; when non-empty, skip the tests unless a change matches one of them.
+        default: '[]'
+        required: false
+        type: string
+      runs_on:
+        description: JSON runner labels. Private overrides must be arrays containing self-hosted; other overrides use the default self-hosted pool.
+        required: false
+        type: string
+      target_organization:
+        required: false
+        type: string
+      no_skip:
+        required: false
+        type: boolean
+    secrets:
+      FNOX_AGE_KEY:
+        description: age secret key to decrypt fnox.toml secrets
+        required: false
+      GH_TOKEN:
+        required: true
+      RAILWAY_API_TOKEN:
+        description: Railway API token for the caller's deploy-test script (used to plan infrastructure changes without deploying)
+        required: false
+      TAKUMI_GUARD_TOKEN:
+        description: auth token for the Takumi Guard malicious-package-blocking registry proxy (used to generate registry configs)
+        required: false
+      VERDACCIO_TOKEN:
+        description: auth token for the private Verdaccio registry (used to generate registry configs)
+        required: false
+jobs:
+  pre:
+    # To avoid testing on synced (mirrored) repos.
+    if: ${{ !inputs.target_organization || github.repository_owner == inputs.target_organization }}
+    runs-on: ${{ (inputs.runs_on && (toJSON(github.event.repository.private) == 'false' || (startsWith(inputs.runs_on, '[') && contains(fromJSON(inputs.runs_on), 'self-hosted'))) && fromJSON(inputs.runs_on)) || (toJSON(github.event.repository.private) == 'false' && 'ubuntu-latest') || fromJSON('["self-hosted", "medium"]') }}
+    outputs:
+      should_skip: ${{ steps.skip_check.outputs.should_skip }}
+    steps:
+      # GitHub's Branch Protection and Rulesets require job running, so we should not skip entier jobs.
+      - if: ${{ !inputs.no_skip }}
+        id: skip_check
+        uses: fkirc/skip-duplicate-actions@04a1aebece824b56e6ad6a401d015479cd1c50b3
+        with:
+          cancel_others: false
+          skip_after_successful_duplicate: true
+          paths_ignore: ${{ inputs.paths_ignore }}
+          paths: ${{ inputs.paths }}
+  detect-node-version-matrix:
+    needs: pre
+    runs-on: ${{ (inputs.runs_on && (toJSON(github.event.repository.private) == 'false' || (startsWith(inputs.runs_on, '[') && contains(fromJSON(inputs.runs_on), 'self-hosted'))) && fromJSON(inputs.runs_on)) || (toJSON(github.event.repository.private) == 'false' && 'ubuntu-latest') || fromJSON('["self-hosted", "medium"]') }}
+    outputs:
+      json: ${{ steps.detect-node-version-matrix.outputs.json }}
+    steps:
+      # Same rejection as the test job below, and for the same reason: this job checks out the
+      # pull-request merge ref and its `npx -y semver` fallback executes a package resolved via
+      # the checked-out workspace's .npmrc, so fork-controlled code could otherwise run on a
+      # persistent self-hosted runner before the test job's rejection fires.
+      - if: ${{ runner.environment == 'self-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        name: Reject fork pull requests on self-hosted runners
+        run: |
+          echo '::error::Fork pull requests are not supported on persistent self-hosted runners.'
+          exit 1
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Clear stale Git state left by a crashed or cancelled previous run
+        uses: WillBooster/reusable-workflows/.github/actions/clear-stale-skip-worktree@main
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # We need Node.js only if no version is declared in mise-managed files and no .node-version exists.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        id: check-node
+        run: |
+          if [[ ! -f .node-version ]] && \
+             ! ([[ -f .tool-versions ]] && grep -qE '^(node|nodejs)[[:space:]]' .tool-versions) && \
+             ! ([[ -f mise.toml ]] && grep -qE '^[[:space:]]*(node|nodejs)[[:space:]]*=' mise.toml) && \
+             (! command -v node > /dev/null || ! command -v npx > /dev/null); then
+            echo "require-node-install=1" >> $GITHUB_OUTPUT
+          fi
+      - if: ${{ steps.check-node.outputs.require-node-install }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          check-latest: true
+          node-version: lts/*
+      # The npx call below is pinned (see its comment), so the gate protects only any other or
+      # future registry resolution in this job, on runners whose npm honours min-release-age.
+      # It also fails the job when the Yarn or Bun on PATH is too old to enforce the gate.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Apply the minimum-release-age policy to global package-manager configs
+        uses: WillBooster/reusable-workflows/.github/actions/apply-release-age-gate@main
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        id: detect-node-version-matrix
+        # We must use actions/setup-node if no Node.js description exists in mise-managed files and no .node-version exists.
+        run: |
+          NODE_VERSIONS=""
+          if [[ ! -f .node-version ]] && \
+             ! ([[ -f .tool-versions ]] && grep -qE '^(node|nodejs)[[:space:]]' .tool-versions) && \
+             ! ([[ -f mise.toml ]] && grep -qE '^[[:space:]]*(node|nodejs)[[:space:]]*=' mise.toml); then
+            CONSTRAINT=$(node -e "console.log(((require('./package.json') || {}).engines || {}).node)")
+            : # Pinned: this job may run with a preinstalled npm < 11.10 that ignores the gate, and
+            : # published npm versions are immutable, so a pin removes the freshly-resolved-latest
+            : # exposure the gate cannot cover here.
+            NODE_VERSIONS=$(npx -y semver@7.8.5 -r "$CONSTRAINT" 14.999.999 16.999.999 18.999.999 20.999.999 22.999.999 26.999.999 | xargs | sed 's/ /","/g' | sed 's/\.999\.999//g')
+          fi
+          echo "json=[\"$NODE_VERSIONS\"]" >> $GITHUB_OUTPUT
+  test:
+    needs: [pre, detect-node-version-matrix]
+    runs-on: ${{ (inputs.runs_on && (toJSON(github.event.repository.private) == 'false' || (startsWith(inputs.runs_on, '[') && contains(fromJSON(inputs.runs_on), 'self-hosted'))) && fromJSON(inputs.runs_on)) || (toJSON(github.event.repository.private) == 'false' && 'ubuntu-latest') || fromJSON(format('["self-hosted", "{0}"]', inputs.ci_label)) }}
+    env:
+      FORCE_COLOR: 3
+      NODE_OPTIONS: --max-old-space-size=4096
+      # arguments
+      # FNOX_AGE_KEY is deliberately NOT job-wide: like VERDACCIO_TOKEN, it is provided
+      # step-scoped only to the steps that actually run fnox (the check-fnox-secrets action and
+      # the consumer script steps), so dependency lifecycle scripts run by the installs and the
+      # lifecycle replay below can never read the long-lived age identity (#458).
+      # Either registry token triggers the registry-config generation/cleanup and the hardened
+      # install path (scripts-disabled credentialed install + tokenless lifecycle replay).
+      HAS_REGISTRY_TOKEN: ${{ !!secrets.VERDACCIO_TOKEN || !!secrets.TAKUMI_GUARD_TOKEN }}
+      HAS_TAKUMI_GUARD_TOKEN: ${{ !!secrets.TAKUMI_GUARD_TOKEN }}
+      HAS_TEST_COMMAND: ${{ !!inputs.custom_test_command }}
+      # Non-secret signal for the `if:` gates below; the VERDACCIO_TOKEN and TAKUMI_GUARD_TOKEN
+      # secrets themselves are provided step-scoped only to the steps whose package-manager
+      # invocations expand them from the generated registry configs.
+      HAS_VERDACCIO_TOKEN: ${{ !!secrets.VERDACCIO_TOKEN }}
+      # Defined-but-empty defaults: yarn1 crashes with "Failed to replace env in config" when a
+      # .npmrc references an UNDEFINED env var (an empty one is fine), so steps that are not
+      # given the secrets still need the variables to exist while the generated .npmrc is on
+      # disk (the Takumi Guard proxy also serves anonymously, so an empty token still installs).
+      TAKUMI_GUARD_TOKEN: ''
+      VERDACCIO_TOKEN: ''
+      WB_ENV: ${{ inputs.environment || 'test' }}
+    strategy:
+      # The reporting step fails on EVERY leg whenever the fixers changed something; with the
+      # default fail-fast a faster sibling leg would cancel the others before their diff was
+      # reported. Only multi-leg matrices are affected at all.
+      fail-fast: false
+      matrix:
+        # c.f. https://github.community/t/reusable-workflow-with-strategy-matrix/205676
+        node-version: ${{ fromJson(needs.detect-node-version-matrix.outputs.json || '[""]') }}
+    steps:
+      - if: ${{ runner.environment == 'self-hosted' }}
+        run: if [[ ! $(docker ps) ]]; then sudo reboot; fi
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        uses: fkirc/skip-duplicate-actions@04a1aebece824b56e6ad6a401d015479cd1c50b3
+        with:
+          cancel_others: true
+          paths_ignore: ${{ inputs.paths_ignore }}
+          paths: ${{ inputs.paths }}
+      - name: Clear stale Git state left by a crashed or cancelled previous run
+        uses: WillBooster/reusable-workflows/.github/actions/clear-stale-skip-worktree@main
+      # Fork pull-request code must never execute on persistent self-hosted runners: dependency
+      # lifecycle scripts and tests would run attacker-controlled code with a persistent
+      # workspace. The historical branch checkout failed for forks as a side effect; keep that
+      # refusal, but explicit. Route fork PRs onto ephemeral runners via
+      # runs_on in a public repository instead; private fork PRs are unsupported.
+      - if: ${{ runner.environment == 'self-hosted' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        name: Reject fork pull requests on self-hosted runners
+        run: |
+          echo '::error::Fork pull requests are not supported on persistent self-hosted runners.'
+          exit 1
+      # persist-credentials: false because this job installs and runs the pull request's own
+      # dependencies: a persisted GITHUB_TOKEN sits in .git/config for the whole job, where any
+      # lifecycle script can read it. Nothing here pushes any more — fixes are reported as a diff
+      # for a developer or agent to apply — so the credential has no remaining use. (Same
+      # reasoning as the retired privileged-split workflows.)
+      # This removes the PUSH credential only. The caller-supplied GH_TOKEN is still handed,
+      # step-scoped, to the steps that run the consumer's test and release-test scripts, so code
+      # those scripts invoke can still read it; narrowing that is a separate change to the caller
+      # contract, not something this workflow can do on its own.
+      # Self-hosted runners check out the head BRANCH instead of the default pull-request merge
+      # ref, so the tree matches github.event.pull_request.head.sha and the collected patch
+      # corresponds to the commit it will be applied onto; fork PRs never reach this on
+      # self-hosted (see the rejection above), and hosted runs keep the default (an empty ref).
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          persist-credentials: false
+          ref: ${{ (runner.environment == 'self-hosted' && (github.head_ref || github.ref_name)) || '' }}
+      # The code-gauge report near the end of the job needs, as an ancestor of HEAD in the local
+      # history, the commit the pull request's changes are measured against, while the checkout is
+      # shallow. A hosted run checks out the pull-request merge commit, whose first parent is the
+      # base it was built on: taking that parent keeps the comparison exact even when the base
+      # branch moved or was rewritten since. A self-hosted run checks out the head branch tip, so
+      # the compare API names the merge-base and how many commits HEAD is ahead of the base
+      # branch, which bounds the depth that reaches it. --shallow-exclude would fetch less but
+      # leaves a broken shallow repository when a commit merging the base branch is fetched. The
+      # checkout persists no credentials, so the job token (read-only on fork pull requests,
+      # which suffices) authenticates explicitly; that is why this runs here, before any code of
+      # the pull request does: a process such code leaves behind could read the token from this
+      # step's command lines. A failure only costs the report, so it never fails the job.
+      - if: ${{ steps.checkout.outcome == 'success' && github.event_name == 'pull_request' && strategy.job-index == 0 }}
+        name: Fetch the base commit for code-gauge
+        id: code-gauge-base
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          if ! grep -qs '"@willbooster/wb":' package.json; then
+            exit 0
+          fi
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$JOB_TOKEN" | base64 | tr -d '\n')"
+          head=$(git rev-parse HEAD)
+          deepen() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" GIT_CONFIG_VALUE_0="$auth" \
+              git fetch --quiet --no-tags --no-recurse-submodules --depth="$1" origin "$head"
+          }
+          if [[ "$IS_MERGE_COMMIT" == true ]]; then
+            deepen 2 && base=$(git rev-parse --verify --quiet 'HEAD^1')
+          else
+            read -r base depth < <(
+              curl --fail --show-error --silent --retry 3 -H "$auth" \
+                "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/compare/$(jq -rn --arg ref "$BASE_REF" '$ref | @uri')...$head?per_page=1&page=2" |
+                jq -r '"\(.merge_base_commit.sha) \(.ahead_by + 1)"'
+            ) && deepen "$depth" && git merge-base --is-ancestor "$base" HEAD
+          fi || {
+            echo '::notice::Skipped code-gauge: the base commit of the pull request could not be fetched.'
+            exit 0
+          }
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          IS_MERGE_COMMIT: ${{ runner.environment != 'self-hosted' }}
+          JOB_TOKEN: ${{ github.token }}
+
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Check version files
+        id: check-ver
+        run: |
+          if [[ -f .tool-versions || -f mise.toml || -f .node-version || -f .python-version ]]; then
+            echo "exist-any-version=1" >> $GITHUB_OUTPUT
+          fi
+          if [[ -f .node-version ]] || \
+             ([[ -f .tool-versions ]] && grep -qE '^(node|nodejs)[[:space:]]' .tool-versions) || \
+             ([[ -f mise.toml ]] && grep -qE '^[[:space:]]*(node|nodejs)[[:space:]]*=' mise.toml); then
+            echo "exist-nodejs-version=1" >> $GITHUB_OUTPUT
+          fi
+      - if: ${{ needs.pre.outputs.should_skip != 'true' && !steps.check-ver.outputs.exist-nodejs-version }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          check-latest: true
+          node-version: ${{ matrix.node-version || 'lts/*' }}
+      - if: ${{ needs.pre.outputs.should_skip != 'true' && steps.check-ver.outputs.exist-any-version && runner.environment == 'self-hosted' }}
+        name: Setup isolated GPG home
+        run: |
+          GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/gnupg.XXXXXX")"
+          chmod 700 "$GNUPGHOME"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+      - if: ${{ needs.pre.outputs.should_skip != 'true' && steps.check-ver.outputs.exist-any-version }}
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          cache: ${{ toJSON(runner.environment != 'self-hosted') }}
+      # Unlike deploy's fail-fast check, this only warns: fork pull requests legitimately run
+      # without secrets.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Warn when fnox secrets cannot be resolved
+        uses: WillBooster/reusable-workflows/.github/actions/check-fnox-secrets@main
+        with:
+          mode: warning
+        env:
+          # Empty when the caller does not provide the secret, which keeps fnox-less consumers unaffected.
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Show environment information
+        id: env-info
+        # https://stackoverflow.com/a/677212
+        run: |
+          echo "concurrency-group: ${GITHUB_WORKFLOW}-${GITHUB_REF}"
+          echo "WB_ENV: $WB_ENV"
+          echo "node: $(node -v)"
+          echo "npm: $(npm -v)"
+          if [[ -f bunfig.toml ]] && \
+             (([[ -f .tool-versions ]] && grep -qE '^bun[[:space:]]' .tool-versions) || \
+              ([[ -f mise.toml ]] && grep -qE '^[[:space:]]*bun[[:space:]]*=' mise.toml)); then
+            echo "bun: $(bun -v)"
+            echo "runner=bun" >> $GITHUB_OUTPUT
+          else
+            YARN=$(yarn -v); echo "yarn: $YARN"
+            if [[ "$YARN" == "1."* ]]; then
+              echo "yarn-dir=$(yarn cache dir)" >> $GITHUB_OUTPUT
+              echo "skip-scripts-option=--ignore-scripts" >> $GITHUB_OUTPUT
+            elif [[ "$YARN" == "2."* ]]; then
+              : # Yarn 3 renamed Yarn 2's --skip-builds to --mode=skip-build.
+              echo "skip-scripts-option=--skip-builds" >> $GITHUB_OUTPUT
+            else
+              echo "skip-scripts-option=--mode=skip-build" >> $GITHUB_OUTPUT
+            fi
+            echo "runner=yarn" >> $GITHUB_OUTPUT
+          fi
+
+          if PYTHON=$(python --version 2> /dev/null); then echo "python: $PYTHON"; fi
+          if POETRY=$(poetry --version 2> /dev/null); then
+            echo "poetry: $POETRY"
+            poetry config virtualenvs.in-project true
+          fi
+
+      # Before every install: on ephemeral GitHub-hosted runners this writes the global release-age
+      # gate (self-hosted runners get the same content from self-host-utils instead), and in both
+      # environments it fails the job when the Yarn or Bun on PATH is too old to enforce it.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Apply the minimum-release-age policy to global package-manager configs
+        uses: WillBooster/reusable-workflows/.github/actions/apply-release-age-gate@main
+      - if: ${{ needs.pre.outputs.should_skip != 'true' && steps.env-info.outputs.yarn-dir }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.env-info.outputs.yarn-dir }}
+          # Don't use **/yarn.lock because it scans yarn.lock in node_modules
+          # c.f. https://github.com/AllanChain/blog/issues/98
+          key: ${{ runner.os }}-yarn-v1-${{ hashFiles('yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-yarn-v1-
+
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Inspect dependency lockfile changes
+        run: |
+          # PkgPreflight is a WillBooster internal service; this uploads changed lockfile contents before install.
+          # Fetch the bootstrap via the authenticated Contents API (5000 req/h/token) instead of anonymous
+          # raw.githubusercontent.com, whose per-IP limit rate-limits shared runners with 429s. Still pinned to
+          # WORKFLOW_SHA for integrity; retry transient failures so a momentary blip doesn't fail the job.
+          curl --fail --show-error --silent --retry 5 --retry-all-errors --retry-delay 2 \
+            -H "authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "accept: application/vnd.github.raw+json" \
+            "https://api.github.com/repos/${WORKFLOW_REPOSITORY}/contents/.github/scripts/create-pkg-preflight-request.cjs?ref=${WORKFLOW_SHA}" \
+            --output "$RUNNER_TEMP/create-pkg-preflight-request.cjs"
+          node "$RUNNER_TEMP/create-pkg-preflight-request.cjs"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+
+      # Route every package manager's installs through Takumi Guard and the private Verdaccio
+      # registry via generated workspace configs (.npmrc for npm/bun/yarn1, .yarnrc.yml for Yarn
+      # Berry; see the generate-registry-configs action for details). Guard covers newly RESOLVED
+      # public packages: package managers may download already-locked packages from the resolved
+      # URL recorded in the lockfile (Yarn 1 always does), bypassing the proxy.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' && env.HAS_REGISTRY_TOKEN == 'true' }}
+        name: Generate registry configs for the private Verdaccio registry and Takumi Guard
+        uses: WillBooster/reusable-workflows/.github/actions/generate-registry-configs@main
+        with:
+          has-takumi-guard-token: ${{ env.HAS_TAKUMI_GUARD_TOKEN }}
+          has-verdaccio-token: ${{ env.HAS_VERDACCIO_TOKEN }}
+      # With a registry token (Verdaccio and/or Takumi Guard), resolve and download with
+      # lifecycle scripts disabled so repository- or dependency-defined preinstall/postinstall
+      # can never read the step-scoped tokens (#449); the tokenless step below replays the
+      # skipped scripts.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Install dependencies
+        run: |
+          if [[ "${{ steps.env-info.outputs.runner }}" == "bun" ]]; then
+            : # --frozen-lockfile: a plain `bun install` silently repairs a bun.lock that is stale
+            : # against package.json, so the job would run dependency resolutions that were never
+            : # reviewed or committed (WillBooster/shared#1126). With NO bun.lock at all,
+            : # --frozen-lockfile silently installs fresh, unpinned resolutions (Bun 1.3.14 exits 0
+            : # and writes no lockfile), so a missing lockfile must fail explicitly.
+            if [[ ! -e bun.lock ]]; then
+              echo "::error::bun.lock is missing; commit it so CI installs stay reproducible"
+              exit 1
+            fi
+            if [[ "$HAS_REGISTRY_TOKEN" == "true" ]]; then
+              bun install --frozen-lockfile --ignore-scripts
+            else
+              bun install --frozen-lockfile
+            fi
+          elif [[ "$HAS_REGISTRY_TOKEN" == "true" ]]; then
+            : # No lifecycle scripts run here, so a single retry only covers transient network
+            : # failures; a reproducible failure is a resolution, auth or lockfile error.
+            ${{ steps.env-info.outputs.runner }} install --no-immutable ${{ steps.env-info.outputs.skip-scripts-option }} || \
+              ${{ steps.env-info.outputs.runner }} install --no-immutable ${{ steps.env-info.outputs.skip-scripts-option }}
+          else
+            : # Retry the same install first: this is the only network-bound step without a retry, and
+            : # letting a transient failure reach the fallback would skip every lifecycle script.
+            ${{ steps.env-info.outputs.runner }} install --no-immutable || ${{ steps.env-info.outputs.runner }} install --no-immutable || {
+              : # Only a reproducible failure reaches here, which keeps postinstall failures tolerated
+              : # (consumers rely on it) while resolution, auth and lockfile errors still fail the job.
+              echo "::warning::Install failed twice; retrying without lifecycle scripts"
+              ${{ steps.env-info.outputs.runner }} install --no-immutable ${{ steps.env-info.outputs.skip-scripts-option }}
+            }
+          fi
+        env:
+          # bun/yarn1 expand the token from the generated .npmrc; Yarn Berry expands it from
+          # the generated .yarnrc.yml.
+          TAKUMI_GUARD_TOKEN: ${{ secrets.TAKUMI_GUARD_TOKEN }}
+          VERDACCIO_TOKEN: ${{ secrets.VERDACCIO_TOKEN }}
+          # Yarn 1 delegates execution to a repository-controlled `yarn-path` binary BEFORE
+          # --ignore-scripts applies, so bypass it exactly when this install is credentialed
+          # (hardened) — a tokenless install has no secret to protect and keeps its pinned
+          # wrapper. Empty means "honor yarn-path" (yarn1's boolifyWithDefault treats '' as
+          # unset); Berry repos always keep their committed yarnPath — it IS the Berry binary.
+          YARN_IGNORE_PATH: ${{ (env.HAS_REGISTRY_TOKEN == 'true' && steps.env-info.outputs.skip-scripts-option == '--ignore-scripts') && '1' || '' }}
+      # --frozen-lockfile accepts any bun.lock that still satisfies package.json, including one the
+      # pinned Bun would write differently (e.g. a lockfile written by another Bun version or left
+      # with orphaned entries); any later install that re-resolves it then commits unrelated
+      # lockfile changes. A plain `bun install` after the frozen one does not always catch it:
+      # it can take the no-change path and keep bun.lock as is. --lockfile-only re-derives
+      # bun.lock without touching node_modules or running lifecycle scripts; the registry tokens
+      # are in this step's environment.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' && steps.env-info.outputs.runner == 'bun' }}
+        name: Check that the pinned Bun leaves bun.lock unchanged
+        run: |
+          : # A lockfile update under a Takumi Guard .npmrc rewrites every resolved URL to the proxy,
+          : # so compare both sides with those URLs stripped (as the normalization step below does):
+          : # only changes made by this re-derivation count, and proxy URLs already committed are left
+          : # to that step.
+          normalize() { sed -E 's#(", )"https://npm\.flatt\.tech/[^"]*"#\1""#g' bun.lock; }
+          normalize > "$RUNNER_TEMP/bun-lock.before"
+          bun install --lockfile-only --ignore-scripts
+          normalize > "$RUNNER_TEMP/bun-lock.after"
+          if ! diff -u --label bun.lock --label bun.lock "$RUNNER_TEMP/bun-lock.before" "$RUNNER_TEMP/bun-lock.after" > "$RUNNER_TEMP/bun-lock.diff"; then
+            head -n 200 "$RUNNER_TEMP/bun-lock.diff"
+            echo "::error::The pinned Bun $(bun -v) rewrites bun.lock as shown above; run \`bun install --lockfile-only\` with that version (as pinned in mise.toml or .tool-versions) and commit bun.lock."
+            exit 1
+          fi
+        env:
+          TAKUMI_GUARD_TOKEN: ${{ secrets.TAKUMI_GUARD_TOKEN }}
+          VERDACCIO_TOKEN: ${{ secrets.VERDACCIO_TOKEN }}
+      # Replay the lifecycle scripts the credentialed install skipped, in an environment without
+      # the registry tokens (the job-level empty values keep ${VERDACCIO_TOKEN} and
+      # ${TAKUMI_GUARD_TOKEN} references in .npmrc/.yarnrc.yml expanding to '' instead of
+      # erroring). Every package is already in the package manager's cache from the step above,
+      # so the private registry is not contacted (and Takumi Guard serves anonymously anyway).
+      - if: ${{ needs.pre.outputs.should_skip != 'true' && env.HAS_REGISTRY_TOKEN == 'true' }}
+        name: Run dependency lifecycle scripts without registry credentials
+        run: |
+          if [[ "${{ steps.env-info.outputs.runner }}" == "bun" ]]; then
+            : # A repeated `bun install` is a no-op that does not replay skipped scripts, so
+            : # force a full cache-hit re-link.
+            rm -rf node_modules
+            bun install --frozen-lockfile || {
+              : # Keep postinstall failures tolerated (consumers rely on it) while still leaving
+              : # a complete node_modules behind — e.g. a repository postinstall that loads fnox
+              : # secrets cannot decrypt here because FNOX_AGE_KEY is deliberately step-scoped away.
+              echo "::warning::Lifecycle scripts failed; completing the install without them"
+              rm -rf node_modules
+              bun install --frozen-lockfile --ignore-scripts
+            }
+          else
+            if [[ "${{ steps.env-info.outputs.skip-scripts-option }}" == "--ignore-scripts" ]]; then
+              : # yarn1 reports "Already up-to-date" and skips scripts unless node_modules is
+              : # removed; Yarn Berry instead tracks unbuilt packages and rebuilds them itself.
+              rm -rf node_modules
+            fi
+            ${{ steps.env-info.outputs.runner }} install --no-immutable || {
+              : # Keep postinstall failures tolerated (consumers rely on it) while still leaving
+              : # a complete node_modules behind.
+              echo "::warning::Lifecycle scripts failed; completing the install without them"
+              ${{ steps.env-info.outputs.runner }} install --no-immutable ${{ steps.env-info.outputs.skip-scripts-option }}
+            }
+          fi
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Run "common/ci-setup" npm script if exists
+        run: if grep -q '"common/ci-setup":' package.json; then ${{ steps.env-info.outputs.runner }} run common/ci-setup; fi
+        env:
+          # Consumer scripts load env vars through wb/fnox (step-scoped; see the fnox check step above).
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Run "test/ci-setup" npm script if exists
+        run: |
+          if grep -q '"test/ci-setup":' package.json; then
+            ${{ steps.env-info.outputs.runner }} run test/ci-setup
+          elif grep -q '"playwright"' package.json; then
+            ${{ steps.env-info.outputs.runner }} playwright install
+          fi
+        env:
+          # Consumer scripts load env vars through wb/fnox (step-scoped; see the fnox check step above).
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+      # When an install has to UPDATE bun.lock while an .npmrc points the default registry at
+      # Takumi Guard (the generated workspace .npmrc with a caller token, or the persistent
+      # anonymous ~/.npmrc that WillBooster/self-host-utils provisions on self-hosted runner
+      # machines — hence no token gate on this step), bun rewrites the
+      # `resolved` URL of every ALREADY-LOCKED package
+      # to https://npm.flatt.tech/… (newly added packages correctly keep ""). The fixer steps
+      # below would then report those URLs as a fix to apply, pinning a shared lockfile to one environment's mirror:
+      # a cold-cache `bun install` afterwards downloads from the proxy on every machine, and fails
+      # outright with 401 for anyone whose npmrc carries a registry.npmjs.org token, because bun
+      # attaches the DEFAULT registry's credentials to the lockfile URL regardless of its host and
+      # Guard rejects every bearer that is not its own. Guard coverage does not depend on these
+      # URLs at all — with an empty `resolved`, bun derives the download URL from the configured
+      # registry, so metadata AND tarballs still go through the proxy. Normalize them away so the
+      # committed lockfile stays registry-agnostic; genuine dependency changes survive untouched.
+      # The match is anchored to `", ` so it only clears a registry entry's `resolved` slot. A
+      # DIRECT tarball dependency carries the same host in two other places that must survive: the
+      # workspace descriptor (`"pkg": "https://…"`, preceded by `": `) and its package tuple's
+      # first element (`"pkg@https://…"`), whose entry has no `resolved` slot at all.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Keep the Takumi Guard proxy out of the committed lockfile
+        run: |
+          if [[ ! -f bun.lock ]]; then exit 0; fi
+          NORMALIZED=$(mktemp "$RUNNER_TEMP/bun-lock.XXXXXX")
+          sed -E 's#(", )"https://npm\.flatt\.tech/[^"]*"#\1""#g' bun.lock > "$NORMALIZED"
+          if cmp -s bun.lock "$NORMALIZED"; then
+            rm -f "$NORMALIZED"
+          else
+            : # Replace with mv rather than writing into the file, matching the .npmrc pattern.
+            rm -f bun.lock
+            mv "$NORMALIZED" bun.lock
+            echo "Rewrote Takumi Guard proxy URLs in bun.lock back to the registry-agnostic form."
+          fi
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Fix code
+        run: |
+          if grep -q '"gen-code":' package.json; then
+            ${{ steps.env-info.outputs.runner }} run gen-code
+          fi
+          if grep -q '"cleanup":' package.json; then
+            ${{ steps.env-info.outputs.runner }} run cleanup
+          elif grep -q '"lint-fix":' package.json; then
+            ${{ steps.env-info.outputs.runner }} run lint-fix
+          elif grep -q '"lint":' package.json; then
+            ${{ steps.env-info.outputs.runner }} run lint
+          fi
+          if grep -q '"build/ci":' package.json; then
+            ${{ steps.env-info.outputs.runner }} run build/ci
+          elif grep -q '"build":' package.json; then
+            ${{ steps.env-info.outputs.runner }} run build
+          fi
+        env:
+          # Consumer scripts load env vars through wb/fnox (step-scoped; see the fnox check step above).
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+          HUSKY: 0
+          LEFTHOOK: 0
+      # Always red when the fixers changed something: nothing commits fixes automatically (the
+      # App-based autofix-apply flow is retired), so the diff below is the deliverable — a
+      # developer or agent applies it and pushes. This job installed and executed the pull
+      # request's own dependencies, so it holds no write credential either way.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Report code fixed by the previous steps
+        run: |
+          if [[ -n "$(git status --porcelain -- .)" ]]; then
+            git status
+            git diff HEAD -- .
+            echo '::error::Found changes during gen-code, cleanup, lint-fix and/or build.'
+            exit 1
+          fi
+      # Typecheck must be executed after `gen-code`
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Run "typecheck" npm script if exists
+        run: |
+          if grep -q '"typecheck":' package.json; then
+            # Deal with .next errors
+            rm -Rf .next
+            ${{ steps.env-info.outputs.runner }} run typecheck
+          fi
+        env:
+          # Consumer scripts load env vars through wb/fnox (step-scoped; see the fnox check step above).
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Test
+        id: test
+        run: |
+          if [[ "$HAS_TEST_COMMAND" == "true" ]]; then
+            if [[ "$CUSTOM_TEST_COMMAND" == *$'\n'* ]]; then
+              echo '::error::custom_test_command must be a single line'
+              exit 1
+            fi
+            read -r -a custom_test_command <<< "$CUSTOM_TEST_COMMAND"
+            test_command=("$RUNNER" run "${custom_test_command[@]}")
+          elif grep -q '"test/ci":' package.json; then
+            test_command=("$RUNNER" run test/ci)
+          elif grep -q '"test":' package.json; then
+            test_command=("$RUNNER" run test)
+          else
+            exit 0
+          fi
+          if [[ "$UPLOAD_TEST_LOG" != "true" ]]; then
+            exec "${test_command[@]}"
+          fi
+          log_dir=$(mktemp -d "$RUNNER_TEMP/test-output.XXXXXX")
+          echo "log_path=$log_dir/test.log" >> "$GITHUB_OUTPUT"
+          # Keep draining test output when the log reaches a file-size limit.
+          set +e
+          "${test_command[@]}" 2>&1 | (trap '' XFSZ; tee "$log_dir/test.log")
+          test_status=("${PIPESTATUS[@]}")
+          if (( test_status[0] != 0 )); then exit "${test_status[0]}"; fi
+          exit "${test_status[1]}"
+        env:
+          UPLOAD_TEST_LOG: ${{ inputs.upload_test_log }}
+          CUSTOM_TEST_COMMAND: ${{ inputs.custom_test_command }}
+          # Consumer scripts load env vars through wb/fnox (step-scoped; see the fnox check step above).
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          RUNNER: ${{ steps.env-info.outputs.runner }}
+      - if: ${{ always() && inputs.upload_test_log && steps.test.outputs.log_path != '' }}
+        name: Upload test log
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-output-${{ runner.os }}-${{ matrix.node-version || 'pinned' }}-${{ job.check_run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.test.outputs.log_path }}
+          retention-days: 14
+          if-no-files-found: error
+      # Warnings only for now, so this step must never fail the job: every expected failure ends
+      # it successfully and continue-on-error covers the rest. It runs even after failed tests,
+      # but after the build (a repository developing wb itself runs wb from its build output) and
+      # before the steps below that modify and stage files, which code-gauge would count as
+      # changes. wb is run directly because Yarn 1 would wrap its output in its own lines. An
+      # older wb has no code-gauge command and prints its general help for it.
+      - if: ${{ !cancelled() && steps.code-gauge-base.outputs.base }}
+        name: Report code-gauge violations in the changed code
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          if [[ "$(node_modules/.bin/wb code-gauge --help 2> /dev/null)" != *--base* ]]; then
+            exit 0
+          fi
+          status=0
+          output=$(node_modules/.bin/wb code-gauge --base "$BASE" 2>&1) || status=$?
+          heading='code-gauge'
+          # wb reports violations and an incomplete check with exit code 0, so anything else is wb failing.
+          if [[ "$status" -ne 0 ]]; then
+            heading="code-gauge (wb failed with exit code $status; not a violation report)"
+            echo "::warning::wb code-gauge failed with exit code $status."
+          fi
+          if [[ -n "$output" ]]; then
+            echo "$output"
+            printf '### %s\n\n```\n%s\n```\n' "$heading" "$output" >> "$GITHUB_STEP_SUMMARY"
+          fi
+        env:
+          BASE: ${{ steps.code-gauge-base.outputs.base }}
+          FORCE_COLOR: 0
+      - if: ${{ needs.pre.outputs.should_skip != 'true' }}
+        name: Run lint-staged
+        run: |
+          if grep -q '"lint-staged":' package.json; then
+            for file in $(ls package.json packages/*/package.json); do
+              sed -i -e 's/"name":/"name" :/' $file
+              git add -A
+            done
+            ${{ steps.env-info.outputs.runner }} run lint-staged --allow-empty
+          fi
+        env:
+          # lint-staged entries are consumer-defined commands that may load env vars through
+          # wb/fnox (step-scoped; see the fnox check step above).
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+      # Note: `env.GITHUB_TOKEN` here reads this step's own step-level env (the runner merges a
+      # step's `env:` into the `env` context before evaluating its `if:`); consumer runs show the
+      # step executing, so this gate is live, not dead.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' && env.GITHUB_TOKEN != '' && github.event_name == 'pull_request' }}
+        name: Test release script
+        run: |
+          if grep -q '"semantic-release":' package.json; then
+            git switch -C "$(jq -r ".branches[0]" .releaserc.json)"
+            if grep -q '"release-test":' package.json; then
+              ${{ steps.env-info.outputs.runner }} run release-test
+            elif [[ "${{ steps.env-info.outputs.runner }}" == "bun" ]]; then
+              # Run semantic-release with Node because it checks Node.js runtime requirements.
+              node node_modules/semantic-release/bin/semantic-release.js --dry-run
+            else
+              ${{ steps.env-info.outputs.runner }} semantic-release --dry-run
+            fi
+          fi
+        env:
+          # The consumer release-test script may load env vars through wb/fnox (step-scoped;
+          # see the fnox check step above).
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          # semantic-release's npm plugin reads the NPM_TOKEN env var for registry auth.
+          NPM_TOKEN: ${{ secrets.VERDACCIO_TOKEN }}
+          # The dry run's npm invocations expand these tokens from the generated .npmrc.
+          TAKUMI_GUARD_TOKEN: ${{ secrets.TAKUMI_GUARD_TOKEN }}
+          VERDACCIO_TOKEN: ${{ secrets.VERDACCIO_TOKEN }}
+      # The deploy-test script validates the deployment configuration against the live platform
+      # (e.g. an infrastructure-as-code plan) without deploying. It does not depend on the Node.js
+      # version, so only the first matrix leg queries the platform. Fork pull requests receive no
+      # secrets, so they skip it; same-repository runs without the token fail loudly instead, since
+      # a caller defining deploy-test must pass it.
+      - if: ${{ needs.pre.outputs.should_skip != 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && strategy.job-index == 0 }}
+        name: Test deploy script
+        run: |
+          if grep -q '"deploy-test":' package.json; then
+            ${{ steps.env-info.outputs.runner }} run deploy-test
+          fi
+        env:
+          # The consumer deploy-test script may load env vars through wb/fnox (step-scoped;
+          # see the fnox check step above).
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+          RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      - if: ${{ always() && steps.checkout.outcome == 'success' && needs.pre.outputs.should_skip != 'true' && inputs.artifact_path }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-artifact-${{ runner.os }}-${{ matrix.node-version || 'pinned' }}-${{ job.check_run_id }}-${{ github.run_attempt }}
+          path: ${{ inputs.artifact_path }}
+
+      - if: ${{ always() && needs.pre.outputs.should_skip != 'true' && env.HAS_REGISTRY_TOKEN == 'true' }}
+        name: Clean up the generated registry configs
+        uses: WillBooster/reusable-workflows/.github/actions/cleanup-registry-configs@main
+      - if: ${{ always() }}
+        name: Clean up pyc files, docker and ports
+        run: |
+          : # pyc
+          sudo rm -f **/*.pyc &
+          : # Docker
+          true $(docker rm -f $(docker ps -q) 2> /dev/null)
+          true $(docker system prune -a -f --filter "until=4h")
+          if [[ ! $(docker ps) ]]; then
+            (which docker && sleep 5 && sudo reboot) &
+          fi
+          : # port — lsof instead of `npx kill-port`: this always() step must not resolve a fresh
+          : # package from the registry (it can run before/without the release-age gate, and the
+          : # legacy-Node matrix legs have npm versions that ignore min-release-age anyway).
+          : # LISTEN only: a bare `-i :3000` also matches processes merely CONNECTED to port 3000
+          : # (e.g. another job's test client on this shared runner), which must not be killed.
+          (lsof -t -i TCP:3000 -sTCP:LISTEN | xargs -r kill -9) 2> /dev/null &

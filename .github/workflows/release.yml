@@ -1,0 +1,575 @@
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      artifact_name:
+        description: Artifact from this workflow run to download before building and releasing
+        required: false
+        type: string
+      artifact_path:
+        description: Destination for the downloaded release artifact
+        default: .tmp/release-artifacts
+        required: false
+        type: string
+      environment:
+        # Exported as WB_ENV. Releases build production artifacts, hence the default.
+        default: production
+        required: false
+        type: string
+      file_path_1:
+        description: Path to a credential file written immediately before the release command
+        required: false
+        type: string
+      github_hosted_runner:
+        description: Cannot override repository visibility; private repositories always use self-hosted runners.
+        required: false
+        type: boolean
+      ignore_renovate:
+        required: false
+        type: boolean
+      runs_on:
+        description: JSON runner labels. Private overrides must be arrays containing self-hosted; other overrides use the default self-hosted pool.
+        required: false
+        type: string
+      skip_build:
+        required: false
+        type: boolean
+      target_organization:
+        required: false
+        type: string
+      trigger_deploy_workflow:
+        description: 'Workflow file to trigger after a new release (e.g., deploy-production.yml). Leave empty to disable.'
+        required: false
+        type: string
+    secrets:
+      DISCORD_WEBHOOK_URL:
+        required: false
+      FILE_CONTENT_1:
+        required: false
+      FNOX_AGE_KEY:
+        description: age secret key to decrypt fnox.toml secrets
+        required: false
+      GH_TOKEN:
+        required: true
+      NPM_TOKEN:
+        description: "auth token for registry.npmjs.org, for packages that token-publish (e.g. first publishes of platform packages, which npm trusted publishing cannot create). Use a granular, package-scoped, short-lived publish token and revoke it once trusted publishing takes over. It reaches only the Release step env: semantic-release's npm plugin reads it, and a consumer release script publishing directly must write its own npm auth config from the env var (the generated workspace .npmrc carries no registry.npmjs.org line)."
+        required: false
+      TAKUMI_GUARD_TOKEN:
+        description: auth token for the Takumi Guard malicious-package-blocking registry proxy (used to generate registry configs)
+        required: false
+      VERDACCIO_PUBLISH_TOKEN:
+        description: publish-capable auth token for the private Verdaccio registry. It reaches only the Release step env, replacing VERDACCIO_TOKEN (the install token) there.
+        required: false
+      VERDACCIO_TOKEN:
+        description: auth token for the private Verdaccio registry (used to generate registry configs)
+        required: false
+
+jobs:
+  release:
+    if: ${{ (!inputs.target_organization || github.repository_owner == inputs.target_organization) && (!inputs.ignore_renovate || (github.event.head_commit.author.username != 'renovate-bot' && github.event.head_commit.author.username != 'renovate[bot]')) }}
+    # Serialize releases per repository (not per ref — two refs can point at the same
+    # commit): with overlapping runs, a run could observe the tag another run just
+    # published at its own commit and re-dispatch that release's deploy.
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+      # The default queue (`single`) cancels an already-pending run when another one queues,
+      # silently dropping a release; keep every queued release.
+      queue: max
+    runs-on: ${{ (inputs.runs_on && (toJSON(github.event.repository.private) == 'false' || (startsWith(inputs.runs_on, '[') && contains(fromJSON(inputs.runs_on), 'self-hosted'))) && fromJSON(inputs.runs_on)) || (toJSON(github.event.repository.private) == 'false' && 'ubuntu-latest') || fromJSON('["self-hosted", "medium"]') }}
+    env:
+      FORCE_COLOR: 3
+      NODE_OPTIONS: --max-old-space-size=4096
+      # arguments
+      # FNOX_AGE_KEY is deliberately NOT job-wide: like VERDACCIO_TOKEN, it is provided
+      # step-scoped only to the steps that actually run fnox (the check-fnox-secrets action and
+      # the consumer script steps), so dependency lifecycle scripts run by the installs and the
+      # lifecycle replay below can never read the long-lived age identity (#458).
+      HAS_DISCORD_WEBHOOK_URL: ${{ !!secrets.DISCORD_WEBHOOK_URL }}
+      HAS_FILE_CONTENT_1: ${{ !!secrets.FILE_CONTENT_1 }}
+      # Any registry token (VERDACCIO_PUBLISH_TOKEN included) triggers the registry-config
+      # generation/cleanup and the hardened install path (scripts-disabled credentialed install
+      # + tokenless lifecycle replay).
+      HAS_REGISTRY_TOKEN: ${{ !!secrets.VERDACCIO_TOKEN || !!secrets.VERDACCIO_PUBLISH_TOKEN || !!secrets.TAKUMI_GUARD_TOKEN }}
+      HAS_TAKUMI_GUARD_TOKEN: ${{ !!secrets.TAKUMI_GUARD_TOKEN }}
+      # Non-secret signal for the `if:` gates below; the VERDACCIO_TOKEN and TAKUMI_GUARD_TOKEN
+      # secrets themselves are provided step-scoped only to the steps whose package-manager
+      # invocations expand them from the generated registry configs.
+      # A publish-token-only caller still needs the Verdaccio auth line that the Release step
+      # expands; its install then fails with a clear auth error instead of a misrouted lookup.
+      HAS_VERDACCIO_TOKEN: ${{ !!secrets.VERDACCIO_TOKEN || !!secrets.VERDACCIO_PUBLISH_TOKEN }}
+      # Defined-but-empty defaults: yarn1 crashes with "Failed to replace env in config" when a
+      # .npmrc references an UNDEFINED env var (an empty one is fine), so steps that are not
+      # given the secrets still need the variables to exist while the generated .npmrc is on
+      # disk (the Takumi Guard proxy also serves anonymously, so an empty token still installs).
+      TAKUMI_GUARD_TOKEN: ''
+      VERDACCIO_TOKEN: ''
+      # The `||` also covers a caller passing an EMPTY string (e.g. an unset vars.* reference),
+      # which would override the input's declared default.
+      WB_ENV: ${{ inputs.environment || 'production' }}
+    steps:
+      - name: Clear stale Git state left by a crashed or cancelled previous run
+        uses: WillBooster/reusable-workflows/.github/actions/clear-stale-skip-worktree@main
+      # semantic-release and the consumer's release scripts need the full history and every tag.
+      # A persistent self-hosted workspace carries .git state over from earlier runs, which can
+      # make this checkout fail or leave the repository shallow even after fetching the full
+      # history, so either outcome rebuilds the clone from scratch below.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+      # This runs before anything is generated in the working tree, which the rebuilding
+      # checkout deletes.
+      - name: Check that the checkout has the full history
+        id: full-history
+        run: |
+          if [[ "$CHECKOUT_OUTCOME" != 'success' ]]; then
+            echo '::warning::The checkout failed; rebuilding it from scratch.'
+          elif [[ "$(git rev-parse --is-shallow-repository 2> /dev/null)" != 'false' ]]; then
+            echo '::warning::The checkout is not a complete Git repository; rebuilding it from scratch.'
+            if [[ -s .git/shallow ]]; then
+              echo 'Shallow boundaries left in the repository, with the refs that reach them:'
+              while read -r commit; do
+                echo "$commit"
+                git for-each-ref --contains "$commit" --format='  %(refname)' 2> /dev/null || true
+              done < .git/shallow
+            fi
+          else
+            exit 0
+          fi
+          echo "rebuild=true" >> "$GITHUB_OUTPUT"
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+      - if: ${{ steps.full-history.outputs.rebuild == 'true' }}
+        name: Remove the broken clone
+        # Without .git, actions/checkout deletes the rest of the directory and clones afresh.
+        run: rm -rf .git
+      - if: ${{ steps.full-history.outputs.rebuild == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check version files
+        id: check-ver
+        run: |
+          if [[ -f .tool-versions || -f mise.toml || -f .node-version || -f .python-version ]]; then
+            echo "exist-any-version=1" >> $GITHUB_OUTPUT
+          fi
+          if [[ -f .node-version ]] || \
+             ([[ -f .tool-versions ]] && grep -qE '^(node|nodejs)[[:space:]]' .tool-versions) || \
+             ([[ -f mise.toml ]] && grep -qE '^[[:space:]]*(node|nodejs)[[:space:]]*=' mise.toml); then
+            echo "exist-nodejs-version=1" >> $GITHUB_OUTPUT
+          fi
+      - if: ${{ !steps.check-ver.outputs.exist-nodejs-version }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.14.0'
+          check-latest: true
+      - if: ${{ steps.check-ver.outputs.exist-any-version && runner.environment == 'self-hosted' }}
+        name: Setup isolated GPG home
+        run: |
+          GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/gnupg.XXXXXX")"
+          chmod 700 "$GNUPGHOME"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+      - if: ${{ steps.check-ver.outputs.exist-any-version }}
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          cache: ${{ toJSON(runner.environment != 'self-hosted') }}
+      - name: Ensure fnox secrets are resolvable
+        uses: WillBooster/reusable-workflows/.github/actions/check-fnox-secrets@main
+        env:
+          # Empty when the caller does not provide the secret, which keeps fnox-less consumers unaffected.
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+      - name: Show environment information
+        id: env-info
+        # https://stackoverflow.com/a/677212
+        run: |
+          echo "WB_ENV: $WB_ENV"
+          echo "node: $(node -v)"
+          echo "npm: $(npm -v)"
+          if [[ -f bunfig.toml ]] && \
+             (([[ -f .tool-versions ]] && grep -qE '^bun[[:space:]]' .tool-versions) || \
+              ([[ -f mise.toml ]] && grep -qE '^[[:space:]]*bun[[:space:]]*=' mise.toml)); then
+            echo "bun: $(bun -v)"
+            echo "runner=bun" >> $GITHUB_OUTPUT
+          else
+            YARN=$(yarn -v); echo "yarn: $YARN"
+            if [[ "$YARN" == "1."* ]]; then
+              echo "yarn-dir=$(yarn cache dir)" >> $GITHUB_OUTPUT
+              echo "skip-scripts-option=--ignore-scripts" >> $GITHUB_OUTPUT
+            elif [[ "$YARN" == "2."* ]]; then
+              : # Yarn 3 renamed Yarn 2's --skip-builds to --mode=skip-build.
+              echo "skip-scripts-option=--skip-builds" >> $GITHUB_OUTPUT
+            else
+              echo "skip-scripts-option=--mode=skip-build" >> $GITHUB_OUTPUT
+            fi
+            echo "runner=yarn" >> $GITHUB_OUTPUT
+          fi
+
+      # Before every install: on ephemeral GitHub-hosted runners this writes the global release-age
+      # gate (self-hosted runners get the same content from self-host-utils instead), and in both
+      # environments it fails the job when the Yarn or Bun on PATH is too old to enforce it.
+      - name: Apply the minimum-release-age policy to global package-manager configs
+        uses: WillBooster/reusable-workflows/.github/actions/apply-release-age-gate@main
+      - if: ${{ steps.env-info.outputs.yarn-dir }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.env-info.outputs.yarn-dir }}
+          # Don't use **/yarn.lock because it scans yarn.lock in node_modules
+          # c.f. https://github.com/AllanChain/blog/issues/98
+          key: ${{ runner.os }}-yarn-v1-${{ hashFiles('yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-yarn-v1-
+
+      # Route every package manager's installs through Takumi Guard and the private Verdaccio
+      # registry via generated workspace configs (.npmrc for npm/bun/yarn1, .yarnrc.yml for Yarn
+      # Berry; see the generate-registry-configs action for details). Guard covers newly RESOLVED
+      # public packages: package managers may download already-locked packages from the resolved
+      # URL recorded in the lockfile (Yarn 1 always does), bypassing the proxy.
+      - if: ${{ env.HAS_REGISTRY_TOKEN == 'true' }}
+        name: Generate registry configs for the private Verdaccio registry and Takumi Guard
+        uses: WillBooster/reusable-workflows/.github/actions/generate-registry-configs@main
+        with:
+          has-takumi-guard-token: ${{ env.HAS_TAKUMI_GUARD_TOKEN }}
+          has-verdaccio-token: ${{ env.HAS_VERDACCIO_TOKEN }}
+      # With a registry token (Verdaccio and/or Takumi Guard), resolve and download with
+      # lifecycle scripts disabled so repository- or dependency-defined preinstall/postinstall
+      # can never read the step-scoped tokens (#449); the tokenless step below replays the
+      # skipped scripts.
+      - name: Install dependencies
+        run: |
+          if [[ "${{ steps.env-info.outputs.runner }}" == "bun" ]]; then
+            : # --frozen-lockfile: a plain `bun install` silently repairs a bun.lock that is stale
+            : # against package.json, so the job would run dependency resolutions that were never
+            : # reviewed or committed (WillBooster/shared#1126). With NO bun.lock at all,
+            : # --frozen-lockfile silently installs fresh, unpinned resolutions (Bun 1.3.14 exits 0
+            : # and writes no lockfile), so a missing lockfile must fail explicitly.
+            if [[ ! -e bun.lock ]]; then
+              echo "::error::bun.lock is missing; commit it so CI installs stay reproducible"
+              exit 1
+            fi
+            if [[ "$HAS_REGISTRY_TOKEN" == "true" ]]; then
+              bun install --frozen-lockfile --ignore-scripts
+            else
+              bun install --frozen-lockfile
+            fi
+          elif [[ "$HAS_REGISTRY_TOKEN" == "true" ]]; then
+            : # No lifecycle scripts run here, so a single retry only covers transient network
+            : # failures; a reproducible failure is a resolution, auth or lockfile error.
+            ${{ steps.env-info.outputs.runner }} install ${{ steps.env-info.outputs.skip-scripts-option }} || \
+              ${{ steps.env-info.outputs.runner }} install ${{ steps.env-info.outputs.skip-scripts-option }}
+          else
+            : # Retry the same install first: this is the only network-bound step without a retry, and
+            : # letting a transient failure reach the fallback would skip every lifecycle script.
+            ${{ steps.env-info.outputs.runner }} install || ${{ steps.env-info.outputs.runner }} install || {
+              : # Only a reproducible failure reaches here, which keeps postinstall failures tolerated
+              : # (consumers rely on it) while resolution, auth and lockfile errors still fail the job.
+              echo "::warning::Install failed twice; retrying without lifecycle scripts"
+              ${{ steps.env-info.outputs.runner }} install ${{ steps.env-info.outputs.skip-scripts-option }}
+            }
+          fi
+        env:
+          # bun/yarn1 expand the token from the generated .npmrc; Yarn Berry expands it from
+          # the generated .yarnrc.yml.
+          TAKUMI_GUARD_TOKEN: ${{ secrets.TAKUMI_GUARD_TOKEN }}
+          VERDACCIO_TOKEN: ${{ secrets.VERDACCIO_TOKEN }}
+          # Yarn 1 delegates execution to a repository-controlled `yarn-path` binary BEFORE
+          # --ignore-scripts applies, so bypass it exactly when this install is credentialed
+          # (hardened) — a tokenless install has no secret to protect and keeps its pinned
+          # wrapper. Empty means "honor yarn-path" (yarn1's boolifyWithDefault treats '' as
+          # unset); Berry repos always keep their committed yarnPath — it IS the Berry binary.
+          YARN_IGNORE_PATH: ${{ (env.HAS_REGISTRY_TOKEN == 'true' && steps.env-info.outputs.skip-scripts-option == '--ignore-scripts') && '1' || '' }}
+      # Replay the lifecycle scripts the credentialed install skipped, in an environment without
+      # the registry tokens (the job-level empty values keep ${VERDACCIO_TOKEN} and
+      # ${TAKUMI_GUARD_TOKEN} references in .npmrc/.yarnrc.yml expanding to '' instead of
+      # erroring). Every package is already in the package manager's cache from the step above,
+      # so the private registry is not contacted (and Takumi Guard serves anonymously anyway).
+      - if: ${{ env.HAS_REGISTRY_TOKEN == 'true' }}
+        name: Run dependency lifecycle scripts without registry credentials
+        run: |
+          if [[ "${{ steps.env-info.outputs.runner }}" == "bun" ]]; then
+            : # A repeated `bun install` is a no-op that does not replay skipped scripts, so
+            : # force a full cache-hit re-link.
+            rm -rf node_modules
+            bun install --frozen-lockfile || {
+              : # Keep postinstall failures tolerated (consumers rely on it) while still leaving
+              : # a complete node_modules behind — e.g. a repository postinstall that loads fnox
+              : # secrets cannot decrypt here because FNOX_AGE_KEY is deliberately step-scoped away.
+              echo "::warning::Lifecycle scripts failed; completing the install without them"
+              rm -rf node_modules
+              bun install --frozen-lockfile --ignore-scripts
+            }
+          else
+            if [[ "${{ steps.env-info.outputs.skip-scripts-option }}" == "--ignore-scripts" ]]; then
+              : # yarn1 reports "Already up-to-date" and skips scripts unless node_modules is
+              : # removed; Yarn Berry instead tracks unbuilt packages and rebuilds them itself.
+              rm -rf node_modules
+            fi
+            ${{ steps.env-info.outputs.runner }} install || {
+              : # Keep postinstall failures tolerated (consumers rely on it) while still leaving
+              : # a complete node_modules behind.
+              echo "::warning::Lifecycle scripts failed; completing the install without them"
+              ${{ steps.env-info.outputs.runner }} install ${{ steps.env-info.outputs.skip-scripts-option }}
+            }
+          fi
+      - if: ${{ inputs.artifact_name }}
+        name: Download release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ inputs.artifact_path || '.tmp/release-artifacts' }}
+      - if: ${{ !inputs.skip_build }}
+        name: Build
+        run: if [[ "$(cat package.json)" == *'"build":'* ]]; then ${{ steps.env-info.outputs.runner }} run build; fi
+        env:
+          # The consumer build script loads env vars through wb/fnox (step-scoped; see the fnox
+          # check step above).
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+      # After waiting in the concurrency queue, a run can be older than the branch head a
+      # later run already released from; releasing from the stale checkout could publish a
+      # lower version after a higher one. GitHub does not guarantee queue ordering, so skip
+      # whenever the remote branch head has moved past this run's commit. A head moved by a
+      # push that creates no run (e.g. [skip ci]) only defers this commit's release to the
+      # next run: semantic-release does not release from a commit behind the branch head
+      # anyway, and the next release includes every unreleased commit.
+      - name: Check whether this run is stale
+        id: stale-check
+        # Branch-triggered runs only: a tag/dispatch ref has no refs/heads entry. A missing
+        # remote head means the branch was deleted — a deletion push still triggers the
+        # workflow with GITHUB_SHA reset to the default branch, which must never be
+        # released. ls-remote's status is read un-piped with --exit-code (2 = ref absent;
+        # anything else non-zero is a transport error, retried once then failed loudly —
+        # nothing has been released yet, so a re-run recovers cleanly).
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/* ]]; then
+            ls_head() { git ls-remote --exit-code origin "refs/heads/$GITHUB_REF_NAME"; }
+            LS_OUT=$(ls_head) && rc=0 || rc=$?
+            if [[ $rc -ne 0 && $rc -ne 2 ]]; then
+              sleep 5
+              LS_OUT=$(ls_head) && rc=0 || rc=$?
+            fi
+            if [[ $rc -ne 0 && $rc -ne 2 ]]; then
+              echo "::error::Could not read refs/heads/$GITHUB_REF_NAME on origin (git ls-remote exited $rc); nothing has been released — re-run the job."
+              exit 1
+            fi
+            REMOTE_HEAD=$(printf '%s' "$LS_OUT" | cut -f1)
+            if [[ $rc -eq 2 && "$GITHUB_RUN_ATTEMPT" != "1" ]]; then
+              echo "::error::This re-run cannot release: $GITHUB_REF_NAME was deleted. Release from a branch that still exists."
+              exit 1
+            elif [[ $rc -eq 2 ]]; then
+              echo "::warning::Skipping the release: $GITHUB_REF_NAME was deleted."
+              echo "stale=true" >> "$GITHUB_OUTPUT"
+            elif [[ "$REMOTE_HEAD" != "$GITHUB_SHA" && "$GITHUB_RUN_ATTEMPT" != "1" ]]; then
+              : # The successor run may have finished before this re-run's failure was fixed, so
+              : # skipping could leave the commit unreleased without anyone noticing.
+              echo "::error::This re-run cannot release: $GITHUB_REF_NAME moved to $REMOTE_HEAD, and semantic-release does not release from an older commit. Re-run the latest Release run for $REMOTE_HEAD instead, or push a commit to $GITHUB_REF_NAME when no run exists for it."
+              exit 1
+            elif [[ "$REMOTE_HEAD" != "$GITHUB_SHA" ]]; then
+              echo "::warning::Skipping the release: $GITHUB_REF_NAME moved to $REMOTE_HEAD; the next release from $REMOTE_HEAD or a later commit includes this commit's changes (push a commit when no run is pending)."
+              echo "stale=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      # This baseline feeds the new-release check that gates the deploy trigger and the
+      # Discord notification, and the re-run check, so skip it (and its fetch cost) when
+      # none of them applies.
+      - if: ${{ steps.stale-check.outputs.stale != 'true' && (inputs.trigger_deploy_workflow || env.HAS_DISCORD_WEBHOOK_URL == 'true' || github.run_attempt != '1') }}
+        name: Record the tags existing before the release
+        id: pre-release-tag
+        # Refresh the tags right before the release (the checkout fetched the full history and
+        # tags at the start of the job). Retry once, then FAIL: nothing has been published yet, and an
+        # unknown baseline could otherwise attribute a pre-existing tag to this run (e.g. a
+        # re-run of an already-released commit) and re-dispatch its deploy.
+        run: |
+          # --prune-tags drops runner-local tags absent from the remote (persistent
+          # self-hosted workspaces can retain a tag from a run whose push failed), so the
+          # baseline reflects the remote tag namespace.
+          fetch_tags() { git fetch --prune --prune-tags --tags --force; }
+          fetch_tags || { sleep 10; fetch_tags; }
+          git tag --list | sort > "$RUNNER_TEMP/tags-before-release.txt"
+      - if: ${{ steps.stale-check.outputs.stale != 'true' && inputs.file_path_1 && env.HAS_FILE_CONTENT_1 == 'true' }}
+        name: Write release credential file
+        run: printf '%s\n' "$FILE_CONTENT_1" > "$FILE_PATH_1"
+        env:
+          FILE_CONTENT_1: ${{ secrets.FILE_CONTENT_1 }}
+          FILE_PATH_1: ${{ inputs.file_path_1 }}
+      - if: ${{ steps.stale-check.outputs.stale != 'true' }}
+        name: Release
+        id: release
+        run: |
+          if [[ "$(cat package.json)" == *'"release":'* ]]; then
+            ${{ steps.env-info.outputs.runner }} run release
+          else
+            # Because the latest semantic-release doesn't work on Bun
+            node node_modules/semantic-release/bin/semantic-release.js
+          fi
+        env:
+          # The consumer release script loads env vars through wb/fnox (step-scoped; see the
+          # fnox check step above). Known residual risk, same as VERDACCIO_TOKEN and NPM_TOKEN
+          # here: `wb release` clean-reinstalls with lifecycle scripts enabled while this step's
+          # credentials are in the environment (shared#1003) — with NPM_TOKEN present that is a
+          # public-registry publish credential, hence the granular short-lived token guidance in
+          # its declaration.
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }} # PAT with contents:write
+          # semantic-release's npm plugin reads the NPM_TOKEN env var for registry auth.
+          # The dedicated npmjs publish token wins; the Verdaccio publish token serves
+          # repositories that publish to the private registry.
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN || secrets.VERDACCIO_PUBLISH_TOKEN }}
+          # The release script's npm invocations expand these tokens from the generated .npmrc,
+          # whose Verdaccio auth line must carry the publish token for a direct `npm publish`;
+          # non-publishing callers keep their read-only install token for reinstalls.
+          TAKUMI_GUARD_TOKEN: ${{ secrets.TAKUMI_GUARD_TOKEN }}
+          VERDACCIO_TOKEN: ${{ secrets.VERDACCIO_PUBLISH_TOKEN || secrets.VERDACCIO_TOKEN }}
+          HUSKY: 0
+          LEFTHOOK: 0
+      # A re-run is how a failed release is retried, but semantic-release releases nothing for a
+      # commit that a tag already covers, e.g. a tag a failed attempt pushed before its publish
+      # failed. Fail instead of succeeding with nothing released.
+      - if: ${{ github.run_attempt != '1' && steps.release.outcome == 'success' && steps.pre-release-tag.outcome == 'success' }}
+        name: Check that the re-run released
+        # A failed fetch keeps the local tags, which include any tag this attempt pushed, so the
+        # check still holds after a transient error.
+        run: |
+          git fetch --prune --prune-tags --tags --force || { sleep 5; git fetch --prune --prune-tags --tags --force; } || true
+          git tag --list | sort > "$RUNNER_TEMP/tags-after-rerun.txt"
+          # Only a new tag at GITHUB_SHA or a descendant is this attempt's release.
+          git tag --contains "$GITHUB_SHA" | sort > "$RUNNER_TEMP/tags-covering-sha.txt"
+          NEW_COVERING_TAGS=$(comm -13 "$RUNNER_TEMP/tags-before-release.txt" "$RUNNER_TEMP/tags-after-rerun.txt" | comm -12 - "$RUNNER_TEMP/tags-covering-sha.txt")
+          COVERING_TAGS=$(tr '\n' ' ' < "$RUNNER_TEMP/tags-covering-sha.txt")
+          if [[ -z "$NEW_COVERING_TAGS" && -n "$COVERING_TAGS" ]]; then
+            echo "::error::This re-run released nothing because ${COVERING_TAGS% } already covers $GITHUB_SHA. If an earlier attempt pushed it and then failed: when it published and only a later step failed, keep the tag (if that step was the deploy dispatch, run \`gh workflow run <deploy workflow> --ref <tag>\`; a failed announcement needs nothing re-run); when it published only partly, complete the remaining publish steps manually; when no publish step ran, delete the tag and its refs/notes/semantic-release-<tag> ref and re-run."
+            exit 1
+          fi
+
+      # !cancelled(): semantic-release can fail AFTER pushing its tag (e.g. a later publish
+      # plugin); the pushed release must still be detected and deployed — a re-run cannot
+      # re-detect it, and the job still fails via the Release step's own outcome.
+      - if: ${{ !cancelled() && (inputs.trigger_deploy_workflow || env.HAS_DISCORD_WEBHOOK_URL == 'true') && steps.pre-release-tag.outcome == 'success' }}
+        name: Check for new release tag
+        id: post-release-tag
+        # semantic-release creates the tag locally before pushing, so tolerate a failed
+        # fetch here instead of failing the job after a successful release. The new tag is
+        # detected as a set difference against the baseline AND must point at the commit
+        # this run built, so a tag published by an overlapping run or an already-released
+        # commit can never re-trigger a deploy. The set difference (not `git describe`,
+        # which prefers annotated tags and can hide semantic-release's lightweight tag
+        # behind an annotated one on the same commit) identifies the created tag. Tag names
+        # may contain shell metacharacters, so they reach later scripts only via env.
+        # A new tag counts as this run's when its commit is GITHUB_SHA or a descendant of it
+        # (release scripts like `npm version` tag a commit they create on top of GITHUB_SHA);
+        # pre-existing tags point at ancestors and never match. Multiple tags are kept
+        # space-joined (refnames cannot contain spaces): multi-semantic-release tags every
+        # workspace package on the same commit. The qualified ref + --end-of-options keeps
+        # tag names starting with '-' from being parsed as options.
+        run: |
+          check_remote_tag() {
+            git ls-remote --exit-code --tags origin "refs/tags/$1" > /dev/null 2>&1
+          }
+          git fetch --prune --prune-tags --tags --force || true
+          git tag --list | sort > "$RUNNER_TEMP/tags-after-release.txt"
+          NEW_TAGS=''
+          NEW_COMMIT=''
+          UNRESOLVED_TAGS=''
+          while IFS= read -r tag; do
+            TAG_COMMIT=$(git rev-parse --verify --end-of-options "refs/tags/$tag^{commit}" 2>/dev/null) || continue
+            git merge-base --is-ancestor "$GITHUB_SHA" "$TAG_COMMIT" 2>/dev/null || continue
+            # Only remotely published tags count: a release script may tag locally and then
+            # fail to push, and `gh workflow run --ref` cannot resolve a local-only tag.
+            # ls-remote --exit-code returns 2 for a missing ref; any other failure is a
+            # transport error, which must not silently drop a published release (a re-run
+            # cannot re-detect it), so retry once and then fail loudly.
+            if check_remote_tag "$tag"; then
+              :
+            else
+              rc=$?
+              if [[ $rc -ne 2 ]]; then
+                sleep 5
+                check_remote_tag "$tag" && rc=0 || rc=$?
+              fi
+              if [[ $rc -eq 2 ]]; then continue; fi
+              if [[ $rc -ne 0 ]]; then
+                # Keep scanning: one unverifiable tag must not swallow the side effects of
+                # tags that DID verify (a re-run cannot re-detect any of them).
+                echo "::error::Could not verify refs/tags/$tag on origin (git ls-remote exited $rc); if it is published, dispatch the deploy manually with \`gh workflow run <workflow> --ref $tag\`."
+                UNRESOLVED_TAGS="${UNRESOLVED_TAGS:+$UNRESOLVED_TAGS }$tag"
+                continue
+              fi
+            fi
+            NEW_TAGS="${NEW_TAGS:+$NEW_TAGS }$tag"
+            NEW_COMMIT=${NEW_COMMIT:-$TAG_COMMIT}
+          done < <(comm -13 "$RUNNER_TEMP/tags-before-release.txt" "$RUNNER_TEMP/tags-after-release.txt")
+          echo "tags=$NEW_TAGS" >> "$GITHUB_OUTPUT"
+          echo "commit=$NEW_COMMIT" >> "$GITHUB_OUTPUT"
+          if [[ -n "$NEW_TAGS" ]]; then
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "${UNRESOLVED_TAGS:-}" ]]; then
+            exit 1
+          fi
+      # outputs.created is still written when the step later fails on an unverifiable tag,
+      # and !cancelled() lets the verified tags' side effects proceed.
+      - if: ${{ !cancelled() && inputs.trigger_deploy_workflow && steps.post-release-tag.outputs.created == 'true' }}
+        name: Trigger deploy workflow
+        # Word splitting on $NEW_TAGS is intended: refnames cannot contain spaces. Each tag
+        # is retried once and a failure does not abort the remaining tags. NOTE: a re-run of
+        # this job cannot re-detect the tags (its baseline already contains them), so if
+        # dispatches still fail, recover manually with
+        # `gh workflow run <deploy workflow> --ref <tag>`.
+        run: |
+          STATUS=0
+          for tag in $NEW_TAGS; do
+            gh workflow run "$DEPLOY_WORKFLOW" --ref "$tag" || gh workflow run "$DEPLOY_WORKFLOW" --ref "$tag" || {
+              echo "::error::Failed to dispatch $DEPLOY_WORKFLOW for $tag; run \`gh workflow run $DEPLOY_WORKFLOW --ref $tag\` manually."
+              STATUS=1
+            }
+          done
+          exit $STATUS
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }} # PAT with contents:write + actions:write
+          DEPLOY_WORKFLOW: ${{ inputs.trigger_deploy_workflow }}
+          NEW_TAGS: ${{ steps.post-release-tag.outputs.tags }}
+      # Notify only when this run actually created a release; a build-only push used to
+      # re-announce the previous tag. Same hardened shape as deploy.yml's notifiers: the
+      # content is JSON-escaped by toJSON and inserted with printf so tag names cannot break
+      # the JSON or the shell, and --fail-with-body surfaces webhook rejections instead of
+      # silently losing the announcement. This step must stay AFTER the deploy trigger:
+      # under bash -e a webhook rejection fails the job, and the deploy dispatch is not
+      # recoverable by a re-run (the re-run's baseline already contains the tag).
+      # allowed_mentions is emptied because the tag name lands in Discord Markdown, and the
+      # commit link uses the SHA so tag names need no URL-encoding.
+      # !cancelled(): the announcement of a created release must still go out when a
+      # deploy dispatch failed (the implicit success() would skip it, unrecoverably).
+      - if: ${{ !cancelled() && env.HAS_DISCORD_WEBHOOK_URL == 'true' && steps.post-release-tag.outputs.created == 'true' }}
+        run: |
+          printf '{"username":"WillBooster Bot","avatar_url":"https://avatars.githubusercontent.com/u/98675783","allowed_mentions":{"parse":[]},"content":%s}' "$CONTENT_JSON" > "$RUNNER_TEMP/discord-payload.json"
+          : # wait=true makes Discord confirm the message was saved; without it an unsaved
+          : # message still returns success and the announcement is silently lost.
+          curl --retry 2 --fail-with-body -X POST -H "Content-Type: application/json" --data @"$RUNNER_TEMP/discord-payload.json" "$DISCORD_WEBHOOK_URL?wait=true"
+          rm -f "$RUNNER_TEMP/discord-payload.json"
+        env:
+          # The link targets the tagged commit, which release scripts like npm version may
+          # create on top of github.sha.
+          CONTENT_JSON: ${{ toJSON(format('[{0}]({1})の最新版 ([{2}]({1}/commit/{3})) をリリースしました。', github.event.repository.name, github.event.repository.html_url, steps.post-release-tag.outputs.tags, steps.post-release-tag.outputs.commit)) }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+      - if: ${{ env.HAS_DISCORD_WEBHOOK_URL == 'true' && failure() }}
+        name: Notify release failure
+        run: |
+          printf '{"username":"WillBooster Bot","avatar_url":"https://avatars.githubusercontent.com/u/98675783","allowed_mentions":{"parse":[]},"content":%s}' "$CONTENT_JSON" > "$RUNNER_TEMP/discord-payload.json"
+          curl --retry 2 --fail-with-body -X POST -H "Content-Type: application/json" --data @"$RUNNER_TEMP/discord-payload.json" "$DISCORD_WEBHOOK_URL?wait=true"
+          rm -f "$RUNNER_TEMP/discord-payload.json"
+        env:
+          CONTENT_JSON: ${{ toJSON(format('[{0}]({1})のリリースに[失敗]({1}/actions/runs/{2})しました。', github.event.repository.name, github.event.repository.html_url, github.run_id)) }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+      # Delete only the file this run wrote: file_path_1 can name a file a consumer commits.
+      - if: ${{ always() && env.HAS_FILE_CONTENT_1 == 'true' }}
+        name: Delete credential files
+        run: |
+          if [[ "$HAS_FILE_CONTENT_1" == "true" && -n "$FILE_PATH_1" ]]; then rm -f -- "$FILE_PATH_1"; fi
+        env:
+          FILE_PATH_1: ${{ inputs.file_path_1 }}
+      - if: ${{ always() && env.HAS_REGISTRY_TOKEN == 'true' }}
+        name: Clean up the generated registry configs
+        uses: WillBooster/reusable-workflows/.github/actions/cleanup-registry-configs@main
