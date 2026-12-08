@@ -20,9 +20,9 @@
     "verify-full": "bun wb verify --full"
   },
   "devDependencies": {
-    "@actions/expressions": "0.3.61",
-    "@willbooster/wb": "23.3.0",
-    "lefthook": "2.2.2",
-    "one-way-git-sync": "6.0.52"
+    "@actions/expressions": "0.3.62",
+    "@willbooster/wb": "24.3.6",
+    "lefthook": "2.2.4",
+    "one-way-git-sync": "6.0.55"
   }
 }
